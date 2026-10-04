@@ -12,6 +12,7 @@ import com.hypixel.hytale.server.core.universe.PlayerRef;
 import com.hypixel.hytale.server.core.universe.world.World;
 import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import com.mystichorizons.mysticnametags.MysticNameTagsPlugin;
+import com.mystichorizons.mysticnametags.nameplate.packet.PacketGlyphSender;
 import com.mystichorizons.mysticnametags.integrations.IntegrationManager;
 import com.mystichorizons.mysticnametags.nameplate.GlyphNameplateManager;
 import com.mystichorizons.mysticnametags.playtime.PlaytimeService;
@@ -82,6 +83,15 @@ public class PlayerListener {
         }
 
         UUID uuid = playerRef.getUuid();
+
+        try {
+            // Re-read tag data before anything renders. On a network this is
+            // what picks up a tag the player equipped on another server.
+            TagManager.get().onPlayerJoin(uuid);
+        } catch (Throwable t) {
+            LOGGER.at(Level.WARNING).withCause(t)
+                    .log("[MysticNameTags] Failed to refresh tag data on join for %s", uuid);
+        }
 
         try {
             PlayerStatManager mgr = PlayerStatManager.get();
@@ -166,6 +176,16 @@ public class PlayerListener {
 
         tagManager.trackOnlinePlayer(playerRef, world);
 
+        // Glyph packets written before this point were dropped by a client that was not yet
+        // accepting entity spawns. Forget them so the next follow tick resends every subject
+        // to this viewer, not just this player's own nameplate.
+        try {
+            GlyphNameplateManager.get().onViewerReady(uuid);
+        } catch (Throwable t) {
+            LOGGER.at(Level.FINE).withCause(t)
+                    .log("[MysticNameTags] Failed to re-arm glyph delivery for %s", uuid);
+        }
+
         try {
             world.execute(() -> {
                 try {
@@ -178,23 +198,6 @@ public class PlayerListener {
         } catch (Throwable t) {
             LOGGER.at(Level.FINE).withCause(t)
                     .log("[MysticNameTags] PlayerReady nameplate refresh failed for %s", uuid);
-        }
-
-        try {
-            for (UUID onlineUuid : tagManager.getTrackedOnlinePlayerIds()) {
-                PlayerRef onlineRef = tagManager.getOnlinePlayer(onlineUuid);
-                World onlineWorld = tagManager.getOnlineWorld(onlineUuid);
-                if (onlineRef == null || onlineWorld == null) continue;
-                if (!world.getName().equals(onlineWorld.getName())) continue;
-
-                try {
-                    tagManager.refreshNameplate(onlineRef, onlineWorld);
-                } catch (Throwable ignored) {
-                }
-            }
-        } catch (Throwable t) {
-            LOGGER.at(Level.FINE).withCause(t)
-                    .log("[MysticNameTags] Failed global refresh pass after PlayerReady for %s", uuid);
         }
 
         // Update Notifier
@@ -255,12 +258,9 @@ public class PlayerListener {
         }
 
         World world = TagManager.get().getOnlineWorld(uuid);
-        try {
-            if (world != null) {
-                GlyphNameplateManager.get().remove(uuid, world);
-            }
-        } catch (Throwable ignored) {
-        } finally {
+        if (world != null) {
+            GlyphNameplateManager.get().disconnectCleanup(uuid, world);
+        } else {
             GlyphNameplateManager.get().forget(uuid);
         }
 
@@ -272,5 +272,7 @@ public class PlayerListener {
         }
 
         TagManager.get().untrackOnlinePlayer(uuid);
+        TagManager.get().onPlayerQuit(uuid);
+        PacketGlyphSender.evictReceiverCache(uuid);
     }
 }

@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'com.mystichorizons.mysticnametags'
-version = '1.2.1'
+version = '1.2.8'
 
 repositories {
     mavenCentral()
@@ -18,13 +18,13 @@ repositories {
         url = 'https://maven.hytale.com/pre-release'
     }
     maven {
-        url "https://repo.codemc.io/repository/creatorfromhell/"
+        url = uri("https://repo.codemc.io/repository/creatorfromhell/")
     }
 }
 
 dependencies {
     // Hytale Server API from official Maven repository
-    compileOnly 'com.hypixel.hytale:Server:2026.03.26-89796e57b'
+    compileOnly 'com.hypixel.hytale:Server:0.6.0'
 
     // JSR305 annotations (@Nonnull, @Nullable)
     compileOnly 'com.google.code.findbugs:jsr305:3.0.2'
@@ -37,12 +37,17 @@ dependencies {
     // SQLite JDBC Driver
     implementation 'org.xerial:sqlite-jdbc:3.45.1.0'
 
+    // Redis client (network-wide tag storage + cross-server sync)
+    implementation 'redis.clients:jedis:5.2.0'
+
     // PlaceholderAPI
     compileOnly files('libs/WiFlowPlaceholderAPI-1.0.0.jar')
     compileOnly files('libs/PlaceholderAPI-1.0.3-CurseForge.jar')
 
     // VaultUnlocked Support
-    compileOnly 'net.cfh.vault:VaultUnlocked:2.18.3'
+    compileOnly('net.cfh.vault:VaultUnlocked:2.20.0') {
+        transitive = false
+    }
 
     // EliteEssentials Support
     compileOnly files('libs/EliteEssentials-1.1.6.jar')
@@ -59,8 +64,8 @@ dependencies {
     // CoinsAndMarkets Support
     compileOnly files('libs/CoinsAndMarkets-0.2.6.jar')
 
-    // Luckperms Support
-    compileOnly 'net.luckperms:api:5.4'
+    // LuckPerms Support
+    compileOnly 'net.luckperms:api:5.5'
 
     // HyperPerms Support
     compileOnly files('libs/HyperPerms-2.9.0.jar')
@@ -72,10 +77,13 @@ dependencies {
     compileOnly files('libs/PrefixesPlus-3.2.6.jar')
 
     //RPGLeveling Support
-    compileOnly files('libs/RPGLeveling-0.2.2.jar')
+    compileOnly files('libs/RPGLeveling-0.3.6.jar')
 
     // Endless Leveling
-    compileOnly files('libs/EndlessLeveling-6.0.5-BETA.jar')
+    compileOnly files('libs/EndlessLeveling.jar')
+
+    // MMOSkills
+    compileOnly files('libs/MMOSkillTree-1.4.1.jar')
 
     // EcoQuest Support - Adds support for adventurer ranks like E -> SS rank
     compileOnly files('libs/EcoTaleQuests-1.5.2.jar')
@@ -96,6 +104,82 @@ java {
     }
 }
 
+def generatedHStatsIdentityDir = layout.buildDirectory.dir('generated/hstats-identity-src')
+
+sourceSets {
+    main {
+        java {
+            srcDir generatedHStatsIdentityDir
+        }
+    }
+}
+
+tasks.register('generateHStatsIdentity') {
+    def hstatsUuidProvider = providers.gradleProperty('mysticnametags.hstats.uuid')
+        .orElse(providers.environmentVariable('MYSTICNAMETAGS_HSTATS_UUID'))
+        .orElse('')
+
+    inputs.property('hstatsUuid', hstatsUuidProvider)
+    outputs.dir(generatedHStatsIdentityDir)
+
+    doLast {
+        def outDir = generatedHStatsIdentityDir.get()
+            .file('com/mystichorizons/mysticnametags/generated')
+            .asFile
+        delete outDir
+        outDir.mkdirs()
+
+        def uuid = hstatsUuidProvider.get().trim()
+        def file = new File(outDir, 'HStatsIdentity.java')
+
+        if (uuid.isEmpty()) {
+            file.text = '''package com.mystichorizons.mysticnametags.generated;
+
+public final class HStatsIdentity {
+    private HStatsIdentity() {
+    }
+
+    public static String getModUuid() {
+        return null;
+    }
+}
+'''
+            return
+        }
+
+        uuid = UUID.fromString(uuid).toString()
+
+        byte[] key = [0x5d, 0x23, 0x6f, 0x19, 0x44, 0x71, 0x08, 0x32, 0x6a, 0x15, 0x53, 0x2c] as byte[]
+        byte[] raw = uuid.getBytes('UTF-8')
+        def encoded = (0..<raw.length).collect { int index ->
+            (raw[index] ^ key[index % key.length]) & 0xff
+        }
+        def keyValues = key.collect { int value -> "(byte) 0x${String.format('%02x', value & 0xff)}" }.join(', ')
+        def dataValues = encoded.collect { int value -> "(byte) 0x${String.format('%02x', value)}" }.join(', ')
+
+        file.text = """package com.mystichorizons.mysticnametags.generated;
+
+import java.nio.charset.StandardCharsets;
+
+public final class HStatsIdentity {
+    private static final byte[] DATA = new byte[] { ${dataValues} };
+    private static final byte[] KEY = new byte[] { ${keyValues} };
+
+    private HStatsIdentity() {
+    }
+
+    public static String getModUuid() {
+        byte[] decoded = new byte[DATA.length];
+        for (int index = 0; index < DATA.length; index++) {
+            decoded[index] = (byte) (DATA[index] ^ KEY[index % KEY.length]);
+        }
+        return new String(decoded, StandardCharsets.UTF_8);
+    }
+}
+"""
+    }
+}
+
 shadowJar {
     archiveClassifier.set('')
     // Exclude server classes from the final JAR
@@ -113,27 +197,190 @@ tasks.named('build') {
     dependsOn shadowJar
 }
 
-// Task to copy server JAR to libs folder if not present
-tasks.register('copyServerJar') {
+def generatedGlyphSlotDir = layout.buildDirectory.dir('generated/glyph-slot-models')
+// Keep in sync with GlyphAssets.MIN_SLOT_OFFSET / MAX_SLOT_OFFSET / SLOT_OFFSET_STEP.
+// A line of n glyphs needs offsets up to 4*(n-1), so +/-256 covers 65 chars per line;
+// the renderer clamps beyond that and the outermost glyphs would pile up.
+def glyphSlotMin = -256
+def glyphSlotMax = 256
+def glyphSlotStep = 4
+
+// Keep in sync with GlyphAssets.TEXTURE_CANVAS / TEXTURE_GUTTER / DEFAULT_CELL / FONT_CELL.
+// Every glyph PNG is a 96x96 canvas with its ink cell at (32,32). The client's entity atlas
+// refuses textures under 32x32 or off the 32 grid, and the quad renderer samples a little
+// outside the UV box at grazing angles, so the cell needs transparent room on every side.
+def glyphTextureCanvas = 96
+def glyphTextureGutter = 32
+// One slot set per ink cell size: GlyphSlot_* for the 16px default family, GlyphSlot32_*
+// for the 32px families. The quad is the cell; the UV box sits on the cell in the texture.
+def glyphSlotSets = [[prefix: 'GlyphSlot_', cell: 16], [prefix: 'GlyphSlot32_', cell: 32]]
+def glyphFontRoot = file('src/main/resources/glyphfonts')
+def glyphModelRoot = file('src/main/resources/Common/NPC/MysticNameTags')
+def glyphFamilies = [
+        default: 16,
+        comic: 32,
+        cursive: 32,
+        impact: 32,
+        mono: 32,
+        sans: 32,
+        serif: 32,
+        thin: 32
+]
+
+tasks.register('generateGlyphSlotModels') {
+    outputs.dir(generatedGlyphSlotDir)
+    outputs.upToDateWhen { false }
+
     doLast {
-        def destJar = file('libs/HytaleServer.jar')
-        if (!destJar.exists()) {
-            def sources = [file('server/HytaleServer.jar'), file('../server/HytaleServer.jar')]
-            for (src in sources) {
-                if (src.exists()) {
-                    copy {
-                        from src
-                        into 'libs'
-                    }
-                    break
-                }
+        def outDir = generatedGlyphSlotDir.get().file('Common/NPC/MysticNameTags').asFile
+        delete outDir
+        outDir.mkdirs()
+
+        glyphSlotSets.each { Map set ->
+            int cell = set.cell as int
+            int halfCell = cell.intdiv(2)
+            for (int x = glyphSlotMin; x <= glyphSlotMax; x += glyphSlotStep) {
+                def sign = x < 0 ? 'm' : 'p'
+                def name = String.format('%s%s%03d.blockymodel', set.prefix, sign, Math.abs(x))
+                def file = new File(outDir, name)
+                file.setText("""{
+  "nodes": [
+    {
+      "id": "1",
+      "name": "face",
+      "position": {"x": ${x}, "y": ${halfCell}, "z": 0},
+      "orientation": {"x": 0, "y": 0, "z": 0, "w": 1},
+      "shape": {
+        "type": "quad",
+        "offset": {"x": 0, "y": 0, "z": 0},
+        "stretch": {"x": 1, "y": 1, "z": 1},
+        "settings": {
+          "isPiece": false,
+          "size": {"x": ${cell}, "y": ${cell}},
+          "normal": "+Z"
+        },
+        "textureLayout": {
+          "front": {
+            "offset": {"x": ${glyphTextureGutter}, "y": ${glyphTextureGutter}},
+            "mirror": {"x": false, "y": false},
+            "angle": 0
+          }
+        },
+        "unwrapMode": "custom",
+        "visible": true,
+        "doubleSided": true,
+        "shadingMode": "fullbright"
+      }
+    }
+  ],
+  "format": "character",
+  "lod": "auto"
+}
+""", 'UTF-8')
             }
         }
     }
 }
 
+tasks.register('verifyGlyphAssets') {
+    inputs.files(fileTree(glyphFontRoot) {
+        include '**/glyph_*.png'
+    })
+    inputs.files(fileTree(glyphModelRoot) {
+        include 'Glyph*.blockymodel'
+    })
+    inputs.file('src/main/resources/Server/Models/MysticNameTags/GlyphLineBase.json')
+
+    doLast {
+        Set<String> expectedNames = null
+        glyphFamilies.each { String family, int cell ->
+            def dir = new File(glyphFontRoot, family)
+            def pngs = dir.listFiles({ File d, String name ->
+                name.startsWith('glyph_') && name.endsWith('.png')
+            } as FilenameFilter)?.toList()?.sort { it.name } ?: []
+
+            if (pngs.size() != 96) {
+                throw new GradleException("Glyph family '${family}' must contain 96 PNGs; found ${pngs.size()}")
+            }
+
+            Set<String> names = pngs.collect { it.name } as Set
+            if (expectedNames == null) {
+                expectedNames = names
+            } else if (names != expectedNames) {
+                throw new GradleException("Glyph family '${family}' does not match the default glyph filename set")
+            }
+
+            int cellMin = glyphTextureGutter
+            int cellMax = glyphTextureGutter + cell
+            pngs.each { File png ->
+                def image = javax.imageio.ImageIO.read(png)
+                if (image == null) {
+                    throw new GradleException("Unreadable glyph PNG: ${png}")
+                }
+                if (image.width != glyphTextureCanvas || image.height != glyphTextureCanvas) {
+                    throw new GradleException("${png} must be ${glyphTextureCanvas}x${glyphTextureCanvas}; found ${image.width}x${image.height}")
+                }
+                if (!image.colorModel.hasAlpha()) {
+                    throw new GradleException("Glyph PNG requires transparency: ${png}")
+                }
+
+                for (int y = 0; y < image.height; y++) {
+                    for (int x = 0; x < image.width; x++) {
+                        int argb = image.getRGB(x, y)
+                        if (((argb >>> 24) & 0xFF) == 0) {
+                            continue
+                        }
+                        if (x < cellMin || x >= cellMax || y < cellMin || y >= cellMax) {
+                            throw new GradleException("Glyph ink must stay inside the ${cell}x${cell} cell at (${cellMin},${cellMin}): ${png} at ${x},${y}")
+                        }
+                        if ((argb & 0xFFFFFF) != 0xFFFFFF) {
+                            throw new GradleException("Glyph pixels must be white for runtime tinting: ${png} at ${x},${y}")
+                        }
+                    }
+                }
+            }
+        }
+
+        def parser = new groovy.json.JsonSlurper()
+        def carrier = parser.parse(new File(glyphModelRoot, 'GlyphLineBase.blockymodel'))
+        // Structure only. Node visibility is a rendering choice, not a validity property, and
+        // pinning it to false here previously made the carrier-visibility question untestable.
+        if (carrier.format != 'character' || carrier.nodes?.size() != 1
+                || carrier.nodes[0].shape?.type != 'quad') {
+            throw new GradleException('GlyphLineBase must be a single-quad Update 6 carrier model')
+        }
+
+        [[name: 'GlyphQuad.blockymodel', size: 16], [name: 'GlyphQuad32.blockymodel', size: 32]].each { spec ->
+            def quad = parser.parse(new File(glyphModelRoot, spec.name))
+            def shape = quad.nodes?.getAt(0)?.shape
+            if (quad.format != 'character' || shape?.type != 'quad' || shape?.visible != true
+                    || shape?.settings?.size?.x != spec.size || shape?.settings?.size?.y != spec.size) {
+                throw new GradleException("Invalid Update 6 glyph quad: ${spec.name}")
+            }
+            def uv = shape?.textureLayout?.front?.offset
+            if (uv?.x != glyphTextureGutter || uv?.y != glyphTextureGutter) {
+                throw new GradleException("Glyph quad UV box must sit on the ink cell at (${glyphTextureGutter},${glyphTextureGutter}): ${spec.name}")
+            }
+        }
+
+        def carrierAsset = parser.parse(file('src/main/resources/Server/Models/MysticNameTags/GlyphLineBase.json'))
+        if (carrierAsset.Model != 'NPC/MysticNameTags/GlyphLineBase.blockymodel') {
+            throw new GradleException('GlyphLineBase model asset does not reference the carrier blockymodel')
+        }
+    }
+}
+
+tasks.named('processResources') {
+    dependsOn 'generateGlyphSlotModels', 'verifyGlyphAssets'
+    // Update 6 run models reference glyph textures directly. The old per-character
+    // ModelAssets are intentionally omitted to avoid decoding 768 unused JSON assets.
+    exclude 'Server/Models/MysticNameTags/Glyph_*.json'
+    exclude 'Server/Models/MysticNameTags/GlyphBase*.json'
+    from(generatedGlyphSlotDir)
+}
+
 tasks.named('compileJava') {
-    dependsOn 'copyServerJar'
+    dependsOn 'generateHStatsIdentity'
 }
 
 // Deploy plugin JAR to server mods folder
